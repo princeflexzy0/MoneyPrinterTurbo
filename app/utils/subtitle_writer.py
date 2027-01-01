@@ -1,10 +1,13 @@
 """Stage subtitle artifacts beside their destination before publication."""
 from contextlib import contextmanager
+from io import StringIO
 import os
 import re
 import tempfile
 
 from loguru import logger
+
+from app.utils.subtitle_reader import iter_subtitle_cues
 
 
 @contextmanager
@@ -26,17 +29,26 @@ def staged_subtitle_file(destination):
 
 
 def has_subtitle_cue(content) -> bool:
-    """Return True when the body carries at least one timed SRT cue.
+    """Return True when the body carries at least one SRT cue with positive duration.
 
     An SRT body without a complete timestamp timing line holds no caption any player
     can display, so a publication built from it is a failed write rather than a
     valid empty result.
     """
     timestamp = r"[0-9]{2,}:[0-5][0-9]:[0-5][0-9],[0-9]{3}"
-    return any(
-        re.fullmatch(rf"\s*{timestamp}\s+-->\s+{timestamp}(?:\s+.*)?\s*", line)
-        for line in str(content or "").splitlines()
-    )
+    header = re.compile(rf"\s*({timestamp})\s+-->\s+({timestamp})(?:\s+.*)?\s*")
+    # Use the reader's cue boundaries but keep stricter timestamps for publication.
+    source = StringIO(str(content or "").removeprefix("\ufeff"), newline=None)
+    for timing, _ in iter_subtitle_cues(source):
+        match = header.fullmatch(timing.group(0))
+        if not match:
+            continue
+        # Only the hours vary in width. Pad them before comparing timestamps.
+        start, end = match.groups()
+        width = max(len(start), len(end))
+        if start.zfill(width) < end.zfill(width):
+            return True
+    return False
 
 
 def write_subtitle_file(destination, content) -> bool:
@@ -59,7 +71,8 @@ def write_subtitle_file(destination, content) -> bool:
         return False
 
     with staged_subtitle_file(destination) as staged:
-        with open(staged, "w", encoding="utf-8") as output:
+        # Translating CRLF again on Windows would insert blank lines inside cues.
+        with open(staged, "w", encoding="utf-8", newline="") as output:
             output.write(content)
         os.replace(staged, destination)
     return True

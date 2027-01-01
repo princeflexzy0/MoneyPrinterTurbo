@@ -320,6 +320,33 @@ class TestVideoService(unittest.TestCase):
         self.assertEqual(source_video.close_calls, 2)
         self.assertEqual(voice_source.close_calls, 1)
 
+    def test_generate_video_keeps_narration_when_srt_has_no_captions(self):
+        params = vd.VideoParams(video_subject="test", subtitle_enabled=True, bgm_type="")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            subtitle = Path(tmp_dir) / "subtitle.srt"
+            for content in (
+                "",
+                "1\n00:00:01,000 -->\nIncomplete\n",
+                "1\n00:00:00,000 --> 00:00:01,000\n   \n",
+            ):
+                with self.subTest(content=content):
+                    subtitle.write_text(content, encoding="utf-8")
+                    source = _FakeMoviePyClip()
+                    voice = _FakeMoviePyClip()
+                    with (
+                        patch.object(vd, "_open_video_clip_quietly", return_value=source),
+                        patch.object(vd, "AudioFileClip", return_value=voice),
+                        patch.object(source, "with_audio", wraps=source.with_audio) as attach,
+                        patch.object(vd, "_write_videofile_with_codec_fallback") as writer,
+                        patch.object(vd, "_get_configured_video_codec", return_value="libx264"),
+                    ):
+                        vd.generate_video(
+                            "combined.mp4", "voice.mp3", str(subtitle),
+                            os.path.join(tmp_dir, "final.mp4"), params,
+                        )
+                    attach.assert_called_once_with(voice)
+                    writer.assert_called_once()
+
     def test_generate_video_composites_subtitles_on_an_opaque_canvas(self):
         """
         The subtitle composite must stay opaque. A transparent canvas makes
@@ -1200,6 +1227,118 @@ class TestVideoService(unittest.TestCase):
 
         self.assertEqual(source_ranges, [(0, 6.0)])
         self.assertEqual(written_durations, [3.0])
+
+    def _combine_videos_written_duration(
+        self,
+        *,
+        source_durations,
+        audio_duration,
+        max_clip_duration,
+        clip_speed=1.0,
+    ):
+        """
+        Return the seconds of video in the clips that combine_videos concatenates,
+        and the number of frames of each clip it writes.
+        """
+
+        written_frames = {}
+
+        class _FakeAudioClip:
+            duration = audio_duration
+
+            def close(self):
+                pass
+
+        class _FakeVideoClip:
+            def __init__(self, duration):
+                self.duration = duration
+                self.size = (1080, 1920)
+                self.w = 1080
+                self.h = 1920
+
+            def subclipped(self, start_time, end_time):
+                return _FakeVideoClip(end_time - start_time)
+
+            def with_speed_scaled(self, factor):
+                return _FakeVideoClip(self.duration / factor)
+
+            def close(self):
+                pass
+
+        def _write_clip(clip, output_file, **_kwargs):
+            # MoviePy's iter_frames() writes int(duration * fps) frames.
+            written_frames[output_file] = int(clip.duration * vd.fps)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch.object(vd, "AudioFileClip", return_value=_FakeAudioClip()),
+                patch.object(
+                    vd,
+                    "_open_video_clip_quietly",
+                    side_effect=lambda video_path: _FakeVideoClip(
+                        source_durations[video_path]
+                    ),
+                ),
+                patch.object(
+                    vd, "_write_videofile_with_codec_fallback", side_effect=_write_clip
+                ),
+                patch.object(vd, "concat_video_clips_with_ffmpeg") as concat_mock,
+            ):
+                vd.combine_videos(
+                    combined_video_path=os.path.join(temp_dir, "combined.mp4"),
+                    video_paths=list(source_durations),
+                    audio_file="audio.mp3",
+                    video_concat_mode=vd.VideoConcatMode.sequential,
+                    max_clip_duration=max_clip_duration,
+                    clip_speed=clip_speed,
+                )
+
+        clip_files = concat_mock.call_args.kwargs["clip_files"]
+        written_duration = sum(written_frames[file] for file in clip_files) / vd.fps
+        return written_duration, list(written_frames.values())
+
+    def test_combine_videos_writes_full_clips_without_losing_a_frame(self):
+        """
+        At 1.1x a 2 second clip is cut from 2.2 seconds of footage, and
+        (11.0 - 8.8) / 1.1 is 1.9999999999999991: MoviePy would write 59 frames,
+        not 60. Every full clip must keep its last frame and cover the narration.
+        """
+        written_duration, frames = self._combine_videos_written_duration(
+            source_durations={"clip.mp4": 100.0},
+            audio_duration=59.85,
+            max_clip_duration=2,
+            clip_speed=1.1,
+        )
+
+        self.assertGreaterEqual(written_duration, 59.85)
+        self.assertEqual(set(frames), {60})
+
+    def test_combine_videos_covers_narration_when_looping_off_grid_clips(self):
+        """
+        A 2.52 second clip is written as 75 frames, 2.5 seconds. Twelve plays
+        of it are 30.0 seconds of video, not the 30.24 that cover the narration.
+        """
+        written_duration, _ = self._combine_videos_written_duration(
+            source_durations={"a.mp4": 2.52, "b.mp4": 2.52, "c.mp4": 2.52},
+            audio_duration=30.1,
+            max_clip_duration=5,
+        )
+
+        self.assertGreaterEqual(written_duration, 30.1)
+
+    def test_combine_videos_skips_slices_shorter_than_one_frame(self):
+        """
+        The last 0.02 seconds of a 6.02 second source hold no frame at 30 fps.
+        They must not be written as an MP4 without frames and concatenated.
+        """
+        written_duration, written_frames = self._combine_videos_written_duration(
+            source_durations={"clip.mp4": 6.02},
+            audio_duration=10.0,
+            max_clip_duration=3,
+        )
+
+        self.assertEqual(written_frames, [90, 90])
+        self.assertGreaterEqual(written_duration, 10.0)
 
     def test_combine_videos_keeps_small_duration_safety_margin(self):
         """

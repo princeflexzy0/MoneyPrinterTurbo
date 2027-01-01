@@ -11,8 +11,10 @@ from uuid import uuid4
 # add project root to python path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from app.providers.material import image as image_provider
+from app.providers.material import wavespeed
 from app.services import task as tm
-from app.models.schema import MaterialInfo, VideoParams
+from app.models.schema import MaterialInfo, SubtitleRequest, VideoParams
 from app.services.state import MemoryState, RedisState
 from app.utils import utils
 
@@ -528,6 +530,23 @@ class TestTaskService(unittest.TestCase):
         generate_script.assert_called_once()
         self.assertEqual(result, {"script": "脚本"})
 
+    def test_start_rejects_missing_wavespeed_key_before_costly_pipeline_steps(self):
+        params = VideoParams(video_subject="test", video_source="wavespeed")
+        state = MemoryState()
+        with (
+            patch.dict(tm.config.app, {"wavespeed_api_keys": [None, " "]}),
+            patch.object(tm, "generate_script") as generate_script,
+            patch.object(tm, "generate_audio") as generate_audio,
+            patch.object(tm, "get_video_materials") as get_materials,
+            patch.object(tm.sm, "state", state),
+        ):
+            result = tm.start("missing-wavespeed-key", params)
+        generate_script.assert_not_called()
+        generate_audio.assert_not_called()
+        get_materials.assert_not_called()
+        self.assertEqual(result["failed_stage"], "preflight")
+        self.assertIn("WaveSpeed", result["error"])
+
     def test_start_rejects_missing_sonilo_key_before_costly_pipeline_steps(self):
         """完整任务缺少 Sonilo Key 时不能先调用 LLM、TTS 或素材服务。"""
         params = VideoParams(video_subject="test", bgm_type="sonilo")
@@ -549,6 +568,56 @@ class TestTaskService(unittest.TestCase):
         self.assertEqual(failed_task["state"], tm.const.TASK_STATE_FAILED)
         self.assertEqual(failed_task["failed_stage"], "preflight")
         self.assertIn("API key", failed_task["error"])
+
+    def test_start_rejects_invalid_whisper_language_before_costly_pipeline_steps(self):
+        """A language Whisper does not know must not cost a script and a narration first."""
+        uploaded_voiceover = VideoParams(
+            video_subject="test", voice_name="no-voice", custom_audio_file="voice.mp3"
+        )
+        for language, params, stop_at in (
+            ("en-US", VideoParams(video_subject="test"), "video"),
+            ("auto", VideoParams(video_subject="test"), "video"),
+            ("en-US", SubtitleRequest(video_script="test"), "subtitle"),
+            ("en-US", VideoParams(video_subject="test"), "materials"),
+            ("en-US", uploaded_voiceover, "video"),
+        ):
+            with (
+                self.subTest(language=language, stop_at=stop_at),
+                patch.dict(tm.config.app, {"subtitle_provider": "whisper"}),
+                patch.object(tm.config, "whisper", {"language": language}),
+                patch.object(tm.subtitle, "model_size", "large-v3"),
+                patch.object(tm.utils, "check_ffmpeg_ready", return_value=True),
+                patch.object(tm, "generate_script", return_value="") as generate_script,
+                patch.object(tm.sm, "state", MemoryState()),
+            ):
+                result = tm.start("invalid-whisper-language", params, stop_at=stop_at)
+
+                generate_script.assert_not_called()
+                self.assertEqual(result["failed_stage"], "preflight")
+                self.assertIn('"en" for English', result["error"])
+                self.assertIn("blank for auto-detection", result["error"])
+
+    def test_start_ignores_whisper_language_when_whisper_is_not_used(self):
+        """A value that Whisper never reads must not stop the task."""
+        for provider, params, stop_at in (
+            ("edge", VideoParams(video_subject="test"), "video"),
+            ("whisper", VideoParams(video_subject="test", subtitle_enabled=False), "video"),
+            ("whisper", VideoParams(video_subject="test", voice_name="no-voice"), "video"),
+            ("whisper", VideoParams(video_subject="test"), "audio"),
+        ):
+            with (
+                self.subTest(provider=provider, stop_at=stop_at),
+                patch.dict(tm.config.app, {"subtitle_provider": provider}),
+                patch.object(tm.config, "whisper", {"language": "en-US"}),
+                patch.object(tm.subtitle, "model_size", "large-v3"),
+                patch.object(tm.utils, "check_ffmpeg_ready", return_value=True),
+                patch.object(tm, "generate_script", return_value="") as generate_script,
+                patch.object(tm.sm, "state", MemoryState()),
+            ):
+                result = tm.start("unused-whisper-language", params, stop_at=stop_at)
+
+                generate_script.assert_called_once()
+                self.assertEqual(result["failed_stage"], "script")
 
     def test_start_does_not_require_sonilo_key_when_volume_is_zero(self):
         """0 音量不会使用 Sonilo，因此缺少 Key 时仍应进入正常任务流水线。"""
@@ -635,8 +704,8 @@ class TestTaskService(unittest.TestCase):
         """未确认或已付款但下载失败的任务都应在状态中保留恢复用 ID。"""
         params = VideoParams(video_subject="test", video_source="wavespeed")
         for error_type in (
-            tm.material.WaveSpeedUnconfirmedTaskError,
-            tm.material.WaveSpeedDownloadError,
+            wavespeed.WaveSpeedUnconfirmedTaskError,
+            wavespeed.WaveSpeedDownloadError,
         ):
             with self.subTest(error_type=error_type):
                 state = MemoryState()
@@ -665,8 +734,8 @@ class TestTaskService(unittest.TestCase):
         """Ambiguous and unusable paid image results must stay visible as failures."""
         params = VideoParams(video_subject="test", video_source="openai_image")
         for error_type in (
-            tm.material.OpenAIImageUnconfirmedError,
-            tm.material.OpenAIImagePaidResultError,
+            image_provider.OpenAIImageUnconfirmedError,
+            image_provider.OpenAIImagePaidResultError,
         ):
             with self.subTest(error_type=error_type):
                 state = MemoryState()
@@ -1229,6 +1298,50 @@ class TestTaskService(unittest.TestCase):
             subtitle_file=created_path, video_script="Hello world."
         )
 
+    def test_generate_subtitle_keeps_the_words_of_an_uploaded_voiceover(self):
+        """
+        用户只上传配音、没有填写文案时，文案由 LLM 生成，与配音内容无关。
+        字幕应保留 Whisper 识别的原话，不能被校正成 LLM 文案。
+        """
+        task_id = "test-custom-audio-generated-script"
+        task_dir = utils.task_dir(task_id)
+        audio_file = os.path.join(task_dir, "custom-audio.mp3")
+        Path(audio_file).write_bytes(b"fake audio")
+        params = VideoParams(
+            video_subject="running",
+            video_script="",
+            subtitle_enabled=True,
+            subtitle_display_mode="sentence",
+        )
+
+        def fake_whisper_create(audio_file, subtitle_file, word_level=False):
+            Path(subtitle_file).write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\nI hated running for years.\n\n",
+                encoding="utf-8",
+            )
+
+        try:
+            with (
+                patch.object(
+                    tm.config,
+                    "app",
+                    dict(tm.config.app, subtitle_provider="whisper"),
+                ),
+                patch.object(tm.subtitle, "create", side_effect=fake_whisper_create),
+            ):
+                subtitle_path = tm.generate_subtitle(
+                    task_id=task_id,
+                    params=params,
+                    video_script="Good shoes protect your knees.",
+                    sub_maker=None,
+                    audio_file=audio_file,
+                )
+            captions = [cue[2] for cue in tm.subtitle.file_to_subtitles(subtitle_path)]
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+        self.assertEqual(captions, ["I hated running for years."])
+
     def test_generate_subtitle_uses_whisper_word_timing_without_correction(self):
         """
         逐词模式必须把 word_level 传给 Whisper，并跳过按整句文案纠正。
@@ -1324,6 +1437,52 @@ class TestTaskService(unittest.TestCase):
 
         self.assertEqual(subtitle_path, "")
         create_subtitle.assert_not_called()
+        whisper_create.assert_not_called()
+
+    def test_generate_subtitle_without_voiceover_does_not_use_whisper(self):
+        """
+        无配音模式的音轨是静音占位，Whisper 识别不到任何内容。
+        即使配置了 Whisper，也应使用按文案估算的时间轴，避免视频丢失字幕。
+        """
+        script = "Hello world. Second sentence."
+        task_id = "test-no-voice-whisper-subtitle"
+        task_dir = utils.task_dir(task_id)
+        audio_file = os.path.join(task_dir, "audio.mp3")
+        params = VideoParams(
+            video_subject="no voiceover",
+            video_script=script,
+            voice_name=tm.voice.NO_VOICE_NAME,
+            subtitle_enabled=True,
+        )
+
+        try:
+            with (
+                patch.object(
+                    tm.config,
+                    "app",
+                    dict(tm.config.app, subtitle_provider="whisper"),
+                ),
+                patch.object(tm.voice, "generate_silent_audio", return_value=True),
+                patch.object(tm.subtitle, "create") as whisper_create,
+            ):
+                sub_maker = tm.voice.tts(
+                    text=script,
+                    voice_name=params.voice_name,
+                    voice_rate=1.0,
+                    voice_file=audio_file,
+                )
+                subtitle_path = tm.generate_subtitle(
+                    task_id=task_id,
+                    params=params,
+                    video_script=script,
+                    sub_maker=sub_maker,
+                    audio_file=audio_file,
+                )
+            captions = [cue[2] for cue in tm.subtitle.file_to_subtitles(subtitle_path)]
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+        self.assertEqual(captions, ["Hello world", "Second sentence"])
         whisper_create.assert_not_called()
 
     def test_generate_subtitle_does_not_fallback_to_whisper_when_edge_fails(self):
@@ -1496,10 +1655,13 @@ class TestTaskService(unittest.TestCase):
         self.assertEqual(result["cross_post_results"], None)
         self.assertEqual(params.video_concat_mode, tm.VideoConcatMode.sequential)
         cross_post.assert_not_called()
+        finished_at = update_task.call_args.kwargs["generation_finished_at"]
+        self.assertGreater(finished_at, 0)
         update_task.assert_called_with(
             "complete-video",
             state=tm.const.TASK_STATE_COMPLETE,
             progress=100,
+            generation_finished_at=finished_at,
             **result,
         )
 
@@ -2049,6 +2211,9 @@ class TestTaskService(unittest.TestCase):
 
         with (
             patch.object(tm.sm, "state", state),
+            patch.object(
+                tm.llm, "generate_social_metadata", return_value={"caption": "Coffee story"}
+            ),
             patch.object(
                 tm.upload_post,
                 "cross_post_video",

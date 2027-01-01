@@ -1,14 +1,17 @@
 import json
+import tempfile
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
+from app.controllers.manager import redis_manager
 from app.controllers.manager.base_manager import TaskQueueFullError
 from app.controllers.manager.memory_manager import InMemoryTaskManager
 from app.controllers.manager.redis_manager import RedisTaskManager
 from app.models import const
 from app.models.schema import VideoParams
 from app.services import task as task_service
+from app.services.state import MemoryState
 
 
 def _queued_payload(func: str, **kwargs) -> str:
@@ -293,6 +296,47 @@ class TestRedisTaskManager(unittest.TestCase):
         self.assertEqual(self.manager.current_tasks, 2)
         self.assertEqual(self.redis_client.eval.call_count, 2)
 
+    def test_resume_defers_requeued_work_to_the_dispatcher(self):
+        self.manager.max_concurrent_tasks = 2
+        self.redis_client.eval.return_value = _queued_payload(
+            "start", task_id="persisted", params=_video_params()
+        )
+        with patch.object(
+            self.manager, "execute_task", side_effect=RuntimeError("can't start new thread")
+        ):
+            self.manager.resume_queued_tasks()
+
+        self.redis_client.rpush.assert_called_once()
+        self.assertEqual(self.manager.current_tasks, 0)
+        self.redis_client.zrem.assert_called_once()
+
+    def test_dispatcher_retries_requeued_work_after_worker_start_failure(self):
+        queue = [_queued_payload("start", task_id="persisted", params=_video_params())]
+        self.redis_client.eval.side_effect = lambda *args: queue.pop(0)
+        self.redis_client.rpush.side_effect = lambda key, payload: queue.append(payload)
+        self.redis_client.llen.return_value = 0
+        stop = MagicMock()
+        # Stop after the retry, independent of how often a pass checks for shutdown.
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 2
+        with (
+            patch.object(self.manager, "_dispatcher_stop", stop),
+            patch.object(self.manager, "fail_tasks_of_expired_slots"),
+            patch.object(
+                self.manager,
+                "execute_task",
+                side_effect=[RuntimeError("can't start new thread"), None],
+            ) as execute,
+        ):
+            self.manager._dispatch_queued_until_stopped()
+
+        self.assertEqual(
+            stop.wait.call_args_list[0].args, (redis_manager._QUEUE_DISPATCH_RETRY_SECONDS,)
+        )
+        self.assertEqual(execute.call_count, 2)
+        self.assertEqual(execute.call_args.kwargs["task_id"], "persisted")
+        self.assertEqual(self.manager.current_tasks, 1)
+        self.assertEqual(queue, [])
+
     def test_enqueue_serializes_video_params_without_mutating_task(self):
         """
         Redis 只能存 JSON；VideoParams 应转换成字典，但原任务仍需保留模型，
@@ -335,6 +379,76 @@ class TestRedisTaskManager(unittest.TestCase):
         self.assertIs(task["func"], task_service.start)
         self.assertIsInstance(task["kwargs"]["params"], VideoParams)
         self.assertEqual(task["kwargs"]["params"].video_subject, "Coffee")
+
+    def test_video_task_queued_with_null_voice_narrates_with_the_default_voice(self):
+        """
+        A /videos task queued with a null or blank voice before the API gave
+        such a request the default voice is still in Redis. It restores as
+        VideoParams, then failed at the audio stage.
+        """
+        for voice_name, expected_voice in (
+            (None, "zh-CN-XiaoxiaoNeural"),
+            ("", "zh-CN-XiaoxiaoNeural"),
+            ("   ", "zh-CN-XiaoxiaoNeural"),
+            ("\t\n", "zh-CN-XiaoxiaoNeural"),
+            (" en-GB-SoniaNeural-Female ", "en-GB-SoniaNeural"),
+        ):
+            with self.subTest(voice_name=voice_name, expected_voice=expected_voice):
+                params = {
+                    **VideoParams(
+                        video_subject="Coffee", video_script="Coffee at night."
+                    ).model_dump(warnings=False),
+                    "voice_name": voice_name,
+                }
+                self.redis_client.eval.return_value = _queued_payload(
+                    "start", task_id="task-1", params=params, stop_at="video"
+                )
+                with patch.object(self.manager, "execute_task") as execute_task:
+                    self.manager.check_queue()
+                execute_task.assert_called_once()
+                func, *args = execute_task.call_args.args
+
+                tts_voices = []
+
+                def record_tts(**kwargs):
+                    # No audio ends the task at the audio stage, before any download.
+                    tts_voices.append(kwargs["voice_name"])
+                    return None
+
+                with (
+                    tempfile.TemporaryDirectory() as storage_dir,
+                    patch("app.utils.utils.storage_dir", return_value=storage_dir),
+                    patch.object(task_service.sm, "state", MemoryState()),
+                    patch.object(
+                        task_service.utils, "check_ffmpeg_ready", return_value=True
+                    ),
+                    patch.object(
+                        task_service, "generate_terms", return_value=["coffee"]
+                    ),
+                    patch.object(task_service.voice, "tts", side_effect=record_tts),
+                ):
+                    func(*args, **execute_task.call_args.kwargs)
+
+                self.assertEqual(tts_voices, [expected_voice])
+
+    def test_queued_video_with_non_string_voice_is_not_dispatched(self):
+        for voice_name in (0, False, {"nested": {"value": 1}}):
+            with self.subTest(voice_name=voice_name):
+                params = {
+                    **VideoParams(video_subject="Coffee").model_dump(warnings=False),
+                    "voice_name": voice_name,
+                }
+                self.redis_client.eval.side_effect = [
+                    _queued_payload(
+                        "start", task_id="task-1", params=params, stop_at="video"
+                    ),
+                    None,
+                ]
+
+                with patch.object(self.manager, "execute_task") as execute_task:
+                    self.manager.check_queue()
+
+                execute_task.assert_not_called()
 
     def test_empty_queue_and_size_use_redis_length(self):
         """队列判空和长度必须直接反映 Redis 当前列表长度。"""

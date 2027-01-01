@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -23,9 +23,14 @@ from typing import Callable, Iterator
 from uuid import uuid4
 
 PREPARED_FORMATS = "mov,matroska,avi,mpegts,mpegvideo,ogg,flv,wav,mp3,flac,aac"
+AUDIO_SAMPLE_RATE = 48_000
 SCHEMA_VERSION = 1
-RENDERER_VERSION = "local-ffmpeg-v1"
+RENDERER_VERSION = "local-ffmpeg-v3"
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+# Start at the first picture even if the discarded source audio starts earlier.
+_SCENE_PTS_FILTER = "setpts=PTS-STARTPTS"
+# A partial decode would shorten the scene to the surviving narration.
+_NARRATION_DECODE_FLAGS = ("-xerror",)
 
 
 class ProjectError(ValueError):
@@ -184,6 +189,7 @@ def stage_graph(spec: dict) -> list[Stage]:
                 scene.get("audio"),
                 scene["duration"] if not scene["audio"] else None,
                 settings.narration_volume,
+                *(_NARRATION_DECODE_FLAGS if scene["audio"] else ()),
             ]
         )
         timing = _fingerprint(
@@ -203,6 +209,7 @@ def stage_graph(spec: dict) -> list[Stage]:
                 settings.width,
                 settings.height,
                 settings.fps,
+                _SCENE_PTS_FILTER,
             ]
         )
         stages.extend(
@@ -226,9 +233,11 @@ def stage_graph(spec: dict) -> list[Stage]:
         )
         scene_fingerprints.append(render)
     assembly = _fingerprint([transform, "assembly", scene_fingerprints])
-    final = _fingerprint(
-        [transform, "export", assembly, spec.get("bgm"), settings.bgm_volume]
-    )
+    # Without an active mix, _build copies the assembly byte for byte.
+    # Keep the existing key for projects with no music and default settings.
+    bgm = spec.get("bgm") if settings.bgm_volume else None
+    volume = settings.bgm_volume if bgm else RenderSettings.bgm_volume
+    final = _fingerprint([transform, "export", assembly, bgm, volume])
     stages.extend(
         [
             Stage(
@@ -255,14 +264,28 @@ class VideoProject:
         with path.open(encoding="utf-8") as source:
             return json.load(source)
 
+    def _localize_output_path(self, output: dict | None) -> None:
+        if output is None:
+            return
+        # A copied project must use its own artifacts even if the original
+        # still exists. Keep the recorded fingerprint directory and filename.
+        # PureWindowsPath accepts both Windows and POSIX separators.
+        saved = PureWindowsPath(output["path"])
+        output["path"] = str(
+            self.directory / "artifacts" / saved.parent.name / saved.name
+        )
+
     def metadata(self) -> dict:
-        return self._read(self.directory / "project.json")
+        metadata = self._read(self.directory / "project.json")
+        self._localize_output_path(metadata.get("last_successful_export"))
+        return metadata
 
     def _revision_path(self, revision: str) -> Path:
         return self.directory / "revisions" / _identifier(revision)
 
     def revision(self, revision: str | None = None) -> dict:
-        revision = revision or self.metadata()["current_revision"]
+        if revision is None:
+            revision = self.metadata()["current_revision"]
         return self._read(self._revision_path(revision) / "spec.json")
 
     def _asset(self, value: str, relative_to: Path) -> dict:
@@ -275,7 +298,7 @@ class VideoProject:
         folder.mkdir(exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".asset-", dir=folder)
         try:
-            with path.open("rb") as source, os.fdopen(fd, "wb") as target:
+            with os.fdopen(fd, "wb") as target, path.open("rb") as source:
                 shutil.copyfileobj(source, target)
                 target.flush()
                 os.fsync(target.fileno())
@@ -337,7 +360,8 @@ class VideoProject:
                 {
                     "id": scene_id,
                     "narration": narration,
-                    "duration": duration,
+                    # Equivalent JSON numbers must share a cache key.
+                    "duration": float(duration),
                     "footage": self._asset(raw["footage"], Path(relative_to)),
                     "audio": self._asset(raw["audio"], Path(relative_to))
                     if raw.get("audio")
@@ -437,14 +461,17 @@ class VideoProject:
             pass
         return None
 
-    def plan(self, revision: str | None = None) -> list[dict]:
-        spec = self.revision(revision)
+    def _verify_source_snapshots(self, spec: dict) -> None:
         for scene in spec["scenes"]:
             self._asset_path(scene["footage"])
             if scene["audio"]:
                 self._asset_path(scene["audio"])
         if spec["bgm"]:
             self._asset_path(spec["bgm"])
+
+    def plan(self, revision: str | None = None) -> list[dict]:
+        spec = self.revision(revision)
+        self._verify_source_snapshots(spec)
         parent = (
             {
                 stage.key: stage.fingerprint
@@ -482,18 +509,26 @@ class VideoProject:
         return planned
 
     def status(self, revision: str | None = None) -> dict:
-        revision = revision or self.metadata()["current_revision"]
-        return self._read(self._revision_path(revision) / "status.json")
+        if revision is None:
+            revision = self.metadata()["current_revision"]
+        status = self._read(self._revision_path(revision) / "status.json")
+        self._localize_output_path(status.get("export"))
+        for clip in status.get("scene_clips", []):
+            self._localize_output_path(clip)
+        return status
 
     def cancel(self, revision: str | None = None) -> None:
         with _lock(self.lock_path):
-            revision = revision or self.metadata()["current_revision"]
+            if revision is None:
+                revision = self.metadata()["current_revision"]
             self.revision(revision)
             _atomic_json(
                 self._revision_path(revision) / "cancel.json", {"cancelled": True}
             )
 
-    def _run(self, arguments: list[str], cancel: Path, timeout: float) -> str:
+    def _run(
+        self, arguments: list[str], cancel: Path, timeout: float, *, cwd: Path | None = None
+    ) -> str:
         if cancel.exists():
             raise RenderCancelled("revision cancelled")
         # Prepared media may contain playlist references. Never let an input
@@ -503,9 +538,11 @@ class VideoProject:
             if argument == "-i":
                 secured_arguments.extend(["-protocol_whitelist", "file,pipe"])
             secured_arguments.append(argument)
+        if cwd is not None and os.path.dirname(secured_arguments[0]):
+            secured_arguments[0] = os.path.abspath(secured_arguments[0])
         with tempfile.TemporaryFile() as errors:
             process = subprocess.Popen(
-                secured_arguments, stdout=subprocess.PIPE, stderr=errors, text=True
+                secured_arguments, stdout=subprocess.PIPE, stderr=errors, text=True, cwd=cwd
             )
             deadline = time.monotonic() + timeout
             try:
@@ -519,9 +556,10 @@ class VideoProject:
                         break
                     except subprocess.TimeoutExpired:
                         pass
-                if process.returncode:
-                    errors.seek(0, os.SEEK_END)
-                    size = errors.tell()
+                # Some FFmpeg builds log decode errors at -loglevel error
+                # but still exit successfully even with -xerror.
+                size = errors.seek(0, os.SEEK_END)
+                if process.returncode or ("-xerror" in arguments and size):
                     errors.seek(max(0, size - 8192))
                     raise ProjectError(
                         "media command failed: "
@@ -565,7 +603,10 @@ class VideoProject:
             if retry:
                 cancel.unlink(missing_ok=True)
             status["state"] = "running"
-            status.pop("error", None)
+            # Rechecking older artifacts can fail after a previous success.
+            # Keep the stage history, but report only this attempt's outcome.
+            for field in ("error", "failed_stage", "export", "promoted", "scene_clips"):
+                status.pop(field, None)
             _atomic_json(folder / "status.json", status)
             results = {}
             current_stage = None
@@ -578,7 +619,7 @@ class VideoProject:
                     raise ProjectError(
                         "FFmpeg toolchain changed; create a revision to rebuild with its new fingerprint"
                     )
-                self.plan(revision)  # Verify source snapshots before starting.
+                self._verify_source_snapshots(spec)
                 for stage in stage_graph(spec):
                     current_stage = stage.key
                     if cancel.exists():
@@ -611,8 +652,22 @@ class VideoProject:
                             **results["export"],
                         }
                         _atomic_json(self.directory / "project.json", metadata)
+                    scene_clips = []
+                    for scene in spec["scenes"]:
+                        scene_id = scene["id"]
+                        clip = results[f"{scene_id}:scene"]
+                        scene_clips.append(
+                            {
+                                "scene_id": scene_id,
+                                "path": clip["path"],
+                                "sha256": clip["sha256"],
+                            }
+                        )
                     status.update(
-                        state="succeeded", promoted=promoted, export=results["export"]
+                        state="succeeded",
+                        promoted=promoted,
+                        export=results["export"],
+                        scene_clips=scene_clips,
                     )
                     _atomic_json(folder / "status.json", status)
                 return status
@@ -666,6 +721,7 @@ class VideoProject:
             if stage.kind == "audio":
                 if scene["audio"]:
                     source = [
+                        *_NARRATION_DECODE_FLAGS,
                         "-format_whitelist",
                         PREPARED_FORMATS,
                         "-i",
@@ -676,7 +732,7 @@ class VideoProject:
                         "-f",
                         "lavfi",
                         "-i",
-                        "anullsrc=r=48000:cl=stereo",
+                        f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=stereo",
                         "-t",
                         str(scene["duration"]),
                     ]
@@ -688,7 +744,7 @@ class VideoProject:
                         "-af",
                         f"volume={settings.narration_volume}",
                         "-ar",
-                        "48000",
+                        str(AUDIO_SAMPLE_RATE),
                         "-ac",
                         "2",
                         "-c:a",
@@ -725,7 +781,19 @@ class VideoProject:
                 duration = self._read(Path(results[f"{scene['id']}:timing"]["path"]))[
                     "duration"
                 ]
-                vf = f"scale={settings.width}:{settings.height}:force_original_aspect_ratio=increase,crop={settings.width}:{settings.height},setsar=1,fps={settings.fps}"
+                # Recover the exact PCM sample count before rounding to a video frame.
+                sample_count = round(duration * AUDIO_SAMPLE_RATE)
+                frame_count = math.ceil(sample_count * settings.fps / AUDIO_SAMPLE_RATE)
+                scene_duration = frame_count / settings.fps
+                # Cover the target in display coordinates before setting square pixels.
+                width, height = settings.width, settings.height
+                display_aspect = "if(gt(sar,0),dar,a)"
+                vf = (
+                    f"{_SCENE_PTS_FILTER},"
+                    f"scale=w='max({width},2*ceil({height}*{display_aspect}/2))':"
+                    f"h='max({height},2*ceil({width}/{display_aspect}/2))',"
+                    f"crop={width}:{height},setsar=1,fps={settings.fps}"
+                )
                 self._run(
                     base
                     + [
@@ -743,20 +811,27 @@ class VideoProject:
                         "1:a:0",
                         "-vf",
                         vf,
+                        "-af",
+                        "apad",
                         "-t",
-                        str(duration),
+                        str(scene_duration),
                         "-c:v",
                         "libx264",
                         "-preset",
                         "veryfast",
                         "-pix_fmt",
                         "yuv420p",
+                        # Avoid video DTS overlap when stream-copying short scenes together.
+                        "-bf",
+                        "0",
                         "-c:a",
                         "aac",
                         "-ar",
-                        "48000",
+                        str(AUDIO_SAMPLE_RATE),
                         "-ac",
                         "2",
+                        "-movie_timescale",
+                        str(math.lcm(AUDIO_SAMPLE_RATE, settings.fps)),
                         "-movflags",
                         "+faststart",
                         str(output),
@@ -778,6 +853,8 @@ class VideoProject:
                     ),
                     encoding="utf-8",
                 )
+                # FFmpeg resolves concat entries as URLs. A '#' in the list's
+                # parent path would truncate the base used for the numeric files.
                 self._run(
                     base
                     + [
@@ -786,7 +863,7 @@ class VideoProject:
                         "-safe",
                         "1",
                         "-i",
-                        str(listing),
+                        listing.name,
                         "-c",
                         "copy",
                         "-movflags",
@@ -795,6 +872,7 @@ class VideoProject:
                     ],
                     cancel,
                     timeout,
+                    cwd=temporary,
                 )
             elif spec["bgm"] and settings.bgm_volume:
                 mix = f"[1:a]volume={settings.bgm_volume}[music];[0:a][music]amix=inputs=2:duration=first:normalize=0[a]"
@@ -878,12 +956,20 @@ class VideoProject:
         ]
 
 
+def _path_option(value: str) -> str:
+    # An empty shell variable must not select the working directory or skip a preset.
+    if not value:
+        raise argparse.ArgumentTypeError("path cannot be empty")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Revision-aware local video projects (prepared media, no API calls)"
     )
     parser.add_argument(
         "--project",
+        type=_path_option,
         required=True,
         help="Project directory; project-scoped snapshots and artifacts",
     )
@@ -893,7 +979,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Create/current-select an immutable revision from a JSON manifest",
     )
     revise.add_argument("manifest")
-    revise.add_argument("--preset", help="Reusable validated render-settings JSON")
+    revise.add_argument(
+        "--preset", type=_path_option, help="Reusable validated render-settings JSON"
+    )
     for name in ("plan", "status", "cancel"):
         commands.add_parser(name).add_argument("--revision")
     render = commands.add_parser("render")
@@ -913,10 +1001,10 @@ def main(argv: list[str] | None = None) -> int:
         project = VideoProject(args.project)
         if args.command == "revise":
             manifest = Path(args.manifest).resolve()
-            with manifest.open(encoding="utf-8") as source:
+            with manifest.open(encoding="utf-8-sig") as source:
                 request = json.load(source)
             if args.preset:
-                with Path(args.preset).open(encoding="utf-8") as source:
+                with Path(args.preset).open(encoding="utf-8-sig") as source:
                     request["settings"] = asdict(
                         RenderSettings.parse(json.load(source))
                     )

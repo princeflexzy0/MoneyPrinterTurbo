@@ -10,8 +10,9 @@ from PIL import Image, ImageDraw
 from pydantic import ValidationError
 
 import cli
+from app.providers.material import image as image_provider
 from app.config import config
-from app.models.schema import ImageMotion, MaterialInfo, TaskVideoRequest, VideoParams
+from app.models.schema import ImageMotion, MaterialInfo, TaskVideoRequest, VideoAspect, VideoParams
 from app.services import material, task, video
 
 
@@ -75,7 +76,7 @@ def test_task_passes_motion_to_local_and_generated_images(motion):
 def test_generated_image_motion_reaches_renderer_without_extra_paid_requests(tmp_path):
     item = MaterialInfo(provider="openai_image", url=str(tmp_path / "scene.png"), duration=2)
     with (
-        patch.object(material, "generate_images_openai", return_value=[item]) as generate,
+        patch.object(image_provider, "generate_images_openai", return_value=[item]) as generate,
         patch.object(video, "render_image_zoom_video", return_value="static.mp4") as render,
         patch.object(material, "_persist_material_sources"),
     ):
@@ -89,7 +90,7 @@ def test_generated_image_motion_reaches_renderer_without_extra_paid_requests(tmp
 
 
 def test_invalid_motion_is_rejected_before_paid_image_generation():
-    with patch.object(material, "generate_images_openai") as generate:
+    with patch.object(image_provider, "generate_images_openai") as generate:
         with pytest.raises(ValueError, match="ImageMotion"):
             material.download_videos(
                 "motion-test", ["scene"], source="openai_image",
@@ -132,6 +133,23 @@ def test_static_image_preserves_alpha_composition(tmp_path):
         pixel = clip.get_frame(0)[32, 32]
         assert 110 <= pixel[0] <= 130
         assert max(pixel[1:]) < 5
+
+
+def test_zoom_keeps_hidden_colors_out_of_transparent_edges(tmp_path):
+    source = tmp_path / "logo.png"
+    # A black border on the black canvas should stay invisible, even when
+    # the PNG stores white under fully transparent pixels.
+    image = Image.new("RGBA", (512, 512), (255, 255, 255, 0))
+    image.paste((0, 0, 0, 255), (128, 128, 384, 384))
+    image.paste((180, 180, 180, 128), (192, 192, 320, 320))
+    image.save(source)
+
+    output = video.render_image_zoom_video(str(source), 1, video_aspect=VideoAspect.portrait)
+    with VideoFileClip(output, audio=False) as clip:
+        # At 3% per second the left edge has moved by about half a pixel.
+        row = clip.get_frame(4 / 30)[256]
+    assert row[110:145].max() < 12
+    assert row[256] == pytest.approx((90, 90, 90), abs=8)
 
 
 @pytest.mark.parametrize("motion", ["static", "zoom"])

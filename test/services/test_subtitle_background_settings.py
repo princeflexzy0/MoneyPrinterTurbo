@@ -1,11 +1,56 @@
 import json
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
+from moviepy import ColorClip
 import numpy as np
+from PIL import ImageFont
 
 from app.models.schema import SubtitleRequest, VideoParams
 from app.services import video
+from app.utils import utils
+
+
+def _caption_ink(text, **style):
+    """Mask of the red pixels that generate_video draws for one caption."""
+    params = VideoParams(**{
+        "video_subject": "caption", "font_name": "MicrosoftYaHeiBold.ttc", "font_size": 60,
+        "stroke_width": 0, "stroke_color": "#FF0000", "text_fore_color": "#FF0000",
+        "bgm_type": "", **style,
+    })
+    frames = []
+    audio = MagicMock(duration=1)
+    audio.__enter__.return_value = audio.with_effects.return_value = audio
+    with tempfile.TemporaryDirectory() as directory:
+        subtitle_path = Path(directory) / "caption.srt"
+        subtitle_path.write_text(
+            f"1\n00:00:00,000 --> 00:00:01,000\n{text}\n\n", encoding="utf-8"
+        )
+        with (
+            patch.object(
+                video, "_open_video_clip_quietly",
+                return_value=ColorClip((1080, 1920), color=(0, 90, 0), duration=1),
+            ),
+            patch.object(video, "AudioFileClip", return_value=audio),
+            patch.object(
+                video, "_write_videofile_with_codec_fallback",
+                side_effect=lambda clip, *_, **__: frames.append(clip.get_frame(0.5)),
+            ),
+        ):
+            video.generate_video(
+                "combined.mp4", "voice.mp3", str(subtitle_path),
+                str(Path(directory) / "final.mp4"), params,
+            )
+    red, green = frames[0][..., 0], frames[0][..., 1]
+    return (red > 128) & (green < 60)
+
+
+def _caption_ink_height(text, **style):
+    """Height in pixels of the red letters that generate_video draws for one caption."""
+    rows = np.where(_caption_ink(text, **style))[0]
+    return int(rows.max() - rows.min() + 1)
 
 
 class TestSubtitleBackgroundSettings(unittest.TestCase):
@@ -59,6 +104,41 @@ class TestSubtitleBackgroundSettings(unittest.TestCase):
 
         self.assertFalse(disabled_params.text_background_color)
         self.assertEqual(colored_params.text_background_color, "#123456")
+
+    def test_background_does_not_cut_words_without_tall_letters(self):
+        """A caption shows the same letters with a background as without one."""
+        for text in ("we", "more", "gypsy", "Time"):
+            plain = _caption_ink_height(text)
+            for rounded in (False, True):
+                with self.subTest(text=text, rounded=rounded):
+                    self.assertEqual(
+                        _caption_ink_height(
+                            text, text_background_color="#000000",
+                            rounded_subtitle_background=rounded,
+                        ),
+                        plain,
+                    )
+
+    def test_full_caption_line_keeps_its_sides(self):
+        """The outline and the swashes at the ends of a full line are drawn whole."""
+        for text, font_name, stroke_width in (
+            ("W" * 15, "MicrosoftYaHeiBold.ttc", 10),
+            ("just beyond the far river", "Charm-Regular.ttf", 0),
+        ):
+            with self.subTest(text=text):
+                font_path = str(Path(utils.font_dir()) / font_name)
+                # Text widths depend on the layout engine that Pillow finds, so take
+                # the largest size that still fits one line (90% of 1080) here.
+                for font_size in range(120, 0, -1):
+                    font = ImageFont.truetype(font_path, font_size)
+                    left, _, right, _ = font.getbbox(text)
+                    if right - left <= 972:
+                        break
+                left, _, right, _ = font.getbbox(text, stroke_width=stroke_width)
+                columns = np.where(_caption_ink(
+                    text, font_name=font_name, font_size=font_size, stroke_width=stroke_width,
+                ))[1]
+                self.assertGreaterEqual(columns.max() - columns.min() + 1, right - left - 2)
 
     def test_visible_text_position_centers_actual_mask_bounds(self):
         """
